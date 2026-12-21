@@ -1,6 +1,6 @@
 # containerdiag
 
-This repository builds a container image available at [quay.io/ibm/containerdiag](https://quay.io/repository/ibm/containerdiag?tab=tags) that helps perform diagnostics on running containers using [worker node debug pods](https://kubernetes.io/docs/tasks/debug/debug-application/debug-running-pod/#node-shell-session). This requires cluster administrator privileges. For additional details, see <https://www.ibm.com/support/pages/mustgather-performance-hang-or-high-cpu-issues-websphere-application-server-linux-containers>
+This repository builds a container image available at [quay.io/ibm/containerdiag](https://quay.io/repository/ibm/containerdiag?tab=tags) that helps perform diagnostics on running containers using [worker node debug pods](https://kubernetes.io/docs/tasks/debug/debug-application/debug-running-pod/#node-shell-session). This requires cluster administrator privileges (see [Ephemeral container mode](#ephemeral-container-mode-no-cluster-administrator-required) for an alternative). For additional details, see <https://www.ibm.com/support/pages/mustgather-performance-hang-or-high-cpu-issues-websphere-application-server-linux-containers>
 
 ## Motivation
 
@@ -13,6 +13,33 @@ This `containerdiag` image may be used to run a worker node debug pod with the d
 ## Examples
 
 For details, see <https://www.ibm.com/support/pages/mustgather-performance-hang-or-high-cpu-issues-websphere-application-server-linux-containers>
+
+## Ephemeral container mode (no cluster administrator required)
+
+By default, `containerdiag.sh` runs in a privileged debug pod on the worker node. Alternatively, `containerdiag.sh -m ephemeral` adds an [ephemeral container](https://kubernetes.io/docs/concepts/workloads/pods/ephemeral-containers/) to the target pod, sharing the process namespace of the target container (`--target`). For example:
+
+```
+./containerdiag.sh -m ephemeral -n $NAMESPACE -p $POD -c $CONTAINER javathreaddumps.sh
+```
+
+### Requirements
+
+* `kubectl` on the `PATH` (`oc debug` does not create ephemeral containers) and a cluster that supports ephemeral containers (Kubernetes 1.25 or later).
+* Permission to update `pods/ephemeralcontainers` in the namespace (for example, `oc auth can-i create pods/ephemeralcontainers`). Cluster administrator is not required.
+* `containerdiag.sh` only. `containerdiag.bat` does not support `-m ephemeral`.
+* To signal a Java process (for example, `javathreaddumps.sh` uses `kill -3`), the ephemeral container must run as the same user as that process.
+
+### Behavior
+
+* `-c CONTAINER` selects the container to target. The default is the first container of the pod.
+* The Java process is not assumed to be PID 1 because entrypoint wrappers (for example, shell scripts, `tini`, or `dumb-init`) are common. `podinfo.sh` scans `/proc` for Java processes, ignoring `logViewer`. `-j` returns **all** Java PIDs (so `javathreaddumps.sh` dumps every JVM), and the lowest Java PID is used for the root filesystem (`/proc/$PID/root`). If no Java process is found, PID 1 is used.
+* Each run adds a new ephemeral container named `containerdiag-<timestamp>`. Ephemeral containers cannot be removed from a pod; they stay in a terminated state until the pod is deleted.
+* When data collection completes, `run.sh` prints a `kubectl cp ... --container=...` command. Run it in another window and **only then** type `OK`. Typing `OK` deletes the archive and ends the ephemeral container, after which `kubectl cp` fails with `container not found`.
+* `javathreaddumps.sh` copies javacores from `/output/javacore*` by default. Use `-c` to add other paths, for example `-c "/output/javacore* /opt/ol/wlp/output/second/javacore*"`.
+
+### Limitations
+
+Ephemeral containers run without host access or elevated capabilities, so the following are not available: `tcpdump.sh` and `perf.sh`, host-level information (`journalctl`, `systemctl`, `systemd-cgls`, `systemd-cgtop`), and the container's stdout/stderr log file (use `kubectl logs`). Container cgroup files are collected from the target's own cgroup (cgroup v2).
 
 ## Support
 
@@ -56,6 +83,7 @@ This image is provided as is without any warranty or support but we will do our 
        ```
        podman manifest push --all quay.io/ibm/containerdiag:latest docker://quay.io/ibm/containerdiag:test$(date +%Y%m%d)
        ```
+    1. The image pull policy is `IfNotPresent` for tags other than `latest`, so a node that already pulled a tag will reuse its cached copy. Use a new tag every time you rebuild, or you may unknowingly test the old scripts.
     1. Then test with that image, for examples:
        ```
        ./containerdiag.sh -i quay.io/ibm/containerdiag:test$(date +%Y%m%d) -d $DEPLOYMENT -n $NAMESPACE test.sh
