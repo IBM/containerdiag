@@ -64,6 +64,7 @@ FINDPATH=""
 CONTAINER_RUNTIME_RUNC=1
 CONTAINER_RUNTIME_CONTAINERD=2
 CONTAINER_RUNTIME_CRUN=3
+CONTAINER_RUNTIME_EPHEMERAL=4
 
 # TODO https://github.com/opencontainers/runc/issues/3462#issuecomment-1155422205
 CMD_RUNC="chroot /host runc"
@@ -128,6 +129,14 @@ fi
 
 CONTAINER_RUNTIME=0
 
+if [ "${CONTAINERDIAG_MODE:-}" = "ephemeral" ]; then
+
+# No container runtime to query: use a single synthetic entry for the loop below
+CONTAINER_RUNTIME=${CONTAINER_RUNTIME_EPHEMERAL}
+CONTAINER_LIST_OUTPUT="$(printf 'ID PID STATUS\nephemeral 1 running\n')"
+
+else
+
 [ "${VERBOSE}" -eq "1" ] && printVerbose "Checking container runtime: runc"
 
 # TODO https://github.com/opencontainers/runc/issues/3462#issuecomment-1155422205
@@ -183,6 +192,8 @@ else
 
   # Remove any stopped containers
   CONTAINER_LIST_OUTPUT="$(echo "${CONTAINER_LIST_OUTPUT}" | grep -v stopped)"
+fi
+
 fi
 
 [ "${VERBOSE}" -eq "1" ] && printVerbose "Container runtime: ${CONTAINER_RUNTIME}"
@@ -263,6 +274,40 @@ for ID in $(echo "${CONTAINER_LIST_OUTPUT}" | awk 'NR > 1 && NF > 2 {print $1}')
       ROOTFS="$(echo "${CRUNSTATEROWS}" | awk 'NR==5')"
       STDOUTERR="$(echo "${CRUNSTATEROWS}" | awk 'NR==6')"
     fi
+  elif [ "${CONTAINER_RUNTIME}" -eq "${CONTAINER_RUNTIME_EPHEMERAL}" ]; then
+
+    # The ephemeral container shares the PID namespace of the target container
+    # (kubectl debug --target). The target's main process is not necessarily
+    # PID 1 (entrypoint wrappers such as tini, dumb-init, or shell scripts), so
+    # look for JVMs in /proc. PID is the lowest Java PID (PID 1 if none is
+    # found) and EPHEMERAL_JAVAPIDS lists all of them for -j. The root
+    # filesystem is reachable through /proc/${PID}/root. There is no host
+    # to query so the pod details come from the environment set by containerdiag.sh.
+    PID="1"
+    EPHEMERAL_JAVAPIDS=""
+    for PROCPID in $(ls /proc 2>/dev/null | grep '^[0-9][0-9]*$' | sort -n); do
+      [ "${PROCPID}" = "$$" ] && continue
+      # 2>/dev/null must come first so a process that exited since the ls doesn't print an error
+      PROCARGS="$(tr '\0' '\n' 2>/dev/null < "/proc/${PROCPID}/cmdline")"
+      # The first argument is the executable. Skip transient tooling JVMs
+      # such as logViewer (same exclusion as the pstree filter below).
+      case "$(echo "${PROCARGS}" | awk 'NR==1')" in
+        java|*/java)
+          if ! echo "${PROCARGS}" | grep -q logViewer; then
+            if [ "${EPHEMERAL_JAVAPIDS}" = "" ]; then
+              PID="${PROCPID}"
+            fi
+            EPHEMERAL_JAVAPIDS="${EPHEMERAL_JAVAPIDS}${PROCPID} "
+          fi
+          ;;
+      esac
+    done
+    [ "${VERBOSE}" -eq "1" ] && printVerbose "ephemeral target PID: ${PID}, Java PIDs: ${EPHEMERAL_JAVAPIDS}"
+    CONTAINERNAME="${CONTAINERDIAG_TARGET:-}"
+    CONTAINERNAMESPACE="${CONTAINERDIAG_NAMESPACE:-}"
+    PODNAME="${CONTAINERDIAG_POD:-}"
+    ROOTFS="/proc/${PID}/root"
+    STDOUTERR=""
   fi
   
   [ "${VERBOSE}" -eq "1" ] && printVerbose "pid: ${PID}, container: ${CONTAINERNAME}, pod: ${PODNAME}, namespace: ${CONTAINERNAMESPACE}, rootfs: ${ROOTFS}, stdouterr: ${STDOUTERR}"
@@ -304,6 +349,9 @@ for ID in $(echo "${CONTAINER_LIST_OUTPUT}" | awk 'NR > 1 && NF > 2 {print $1}')
         if [ "${OUTPUTTYPE}" -eq "0" ]; then
           if [ "${FINDJAVA}" -eq "0" ]; then
             printf "%s" "${PID}"
+          elif [ "${CONTAINERDIAG_MODE:-}" = "ephemeral" ]; then
+            # All Java processes in the shared PID namespace, not just descendants of ${PID}
+            printf "%s" "${EPHEMERAL_JAVAPIDS:-${PID}}"
           else
             # This is the -j option so only look for Java PIDs
             # Example pstree output:
