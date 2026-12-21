@@ -140,7 +140,14 @@ processContainer() {
   done
 
   if [ "${GETSTANDARD}" -eq "1" ]; then
-    PODSTDOUTERR="$(podinfo.sh -c -o "${PODNAME}")"
+    PODSTDOUTERR=""
+    if [ "${CONTAINERDIAG_MODE:-}" = "ephemeral" ]; then
+      # The container's stdout/stderr log file lives on the node, which we can't
+      # access. It is not collected in this mode; use kubectl logs instead.
+      [ "${VERBOSE}" -eq "1" ] && printVerbose "processContainer skipping stdout/stderr in ephemeral mode"
+    else
+      PODSTDOUTERR="$(podinfo.sh -c -o "${PODNAME}")"
+    fi
     if [ "${PODSTDOUTERR}" != "" ]; then
 
       [ "${VERBOSE}" -eq "1" ] && printVerbose "processContainer PODSTDOUTERR=${PODSTDOUTERR}"
@@ -211,6 +218,17 @@ processContainerExtras() {
     [ "${VERBOSE}" -eq "1" ] && printVerbose "processContainerExtras processing source container ${SOURCECONTAINER} to ${FSPREFIX}"
     mkdir -p "${FSPREFIX}/cgroup/cpuset"
     echo "${PODPID}" > "${FSPREFIX}/pid.txt"
+
+    if [ "${CONTAINERDIAG_MODE:-}" = "ephemeral" ]; then
+      # The target's cgroup files are visible through its root filesystem
+      # (cgroup v2 in the target's cgroup namespace)
+      cp "/proc/${PODPID}/cgroup" "${FSPREFIX}/cgroup/"
+      for CGFILE in cpu.max cpu.stat cpu.pressure memory.max memory.current memory.stat memory.events memory.pressure io.pressure pids.current pids.max cpuset.cpus cpuset.cpus.effective; do
+        cp "/proc/${PODPID}/root/sys/fs/cgroup/${CGFILE}" "${FSPREFIX}/cgroup/" 2>/dev/null
+      done
+      return
+    fi
+
     cp "/host/proc/${PODPID}/cgroup" "${FSPREFIX}/cgroup/"
 
     # Grab the actual cgroup name
