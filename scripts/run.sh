@@ -92,9 +92,22 @@ printError() {
   printVerbose "ERROR: " "${@}"
 }
 
+# In ephemeral mode (containerdiag.sh -m ephemeral) we run in an ephemeral container
+# inside the pod rather than in a privileged node debug pod, so there is no /host.
+EPHEMERAL=0
+HOSTPREFIX="/host"
+if [ "${CONTAINERDIAG_MODE:-}" = "ephemeral" ]; then
+  EPHEMERAL=1
+  HOSTPREFIX=""
+fi
+
 runOnHost() {
   # unshare -rR /host "${@}"
-  chroot /host "${@}"
+  if [ "${EPHEMERAL}" -eq "1" ]; then
+    "${@}"
+  else
+    chroot /host "${@}"
+  fi
 }
 
 if [ "${#}" -eq 0 ]; then
@@ -120,6 +133,12 @@ pushd "${TARGETDIR}" || exit 1
 # Now we can finally start the execution
 printInfo "started on $(hostname) ($(uname -m)) version ${VERSION}"
 
+if [ "${EPHEMERAL}" -eq "1" ]; then
+  # The launcher told us the pod, namespace, and our own container name
+  DEBUGPODNAME="${CONTAINERDIAG_POD:-}"
+  DEBUGPODNAMESPACE="${CONTAINERDIAG_NAMESPACE:-}"
+  DEBUGCONTAINERNAME="${CONTAINERDIAG_CONTAINER:-}"
+else
 # First try to find the name of the debug pod because we'll need it later
 # and it's pointless to continue if we can't find it.
 # We touch a file in our temp directory which we'll then search for.
@@ -143,6 +162,7 @@ fi
 
 DEBUGPODNAME="$(echo "${DEBUGPODINFO}" | awk '{print $2}')"
 DEBUGPODNAMESPACE="$(echo "${DEBUGPODINFO}" | awk '{print $3}')"
+fi
 
 if [ "${DEBUGPODNAME}" = "" ] || [ "${DEBUGPODNAMESPACE}" = "" ] || [ "${DEBUGPODNAME}" = "null" ] || [ "${DEBUGPODNAMESPACE}" = "null" ]; then
   if [ "${VERBOSE}" -eq "1" ]; then
@@ -154,7 +174,11 @@ if [ "${DEBUGPODNAME}" = "" ] || [ "${DEBUGPODNAMESPACE}" = "" ] || [ "${DEBUGPO
   fi
 fi
 
-printInfo "debug node pod name = '${DEBUGPODNAME}' and namespace = '${DEBUGPODNAMESPACE}'"
+if [ "${EPHEMERAL}" -eq "1" ]; then
+  printInfo "ephemeral container '${DEBUGCONTAINERNAME}' in pod '${DEBUGPODNAME}' and namespace = '${DEBUGPODNAMESPACE}'"
+else
+  printInfo "debug node pod name = '${DEBUGPODNAME}' and namespace = '${DEBUGPODNAMESPACE}'"
+fi
 
 nodeInfo() {
   mkdir -p node/$1
@@ -170,7 +194,9 @@ nodeInfo() {
   netstat -i &> node/$1/netstati.txt
   netstat -s &> node/$1/netstats.txt
   netstat -anop &> node/$1/netstat.txt
-  runOnHost systemd-cgtop -b --depth=5 -d 1 -n 2 &> node/$1/cgtop.txt
+  if [ "${EPHEMERAL}" -eq "0" ]; then
+    runOnHost systemd-cgtop -b --depth=5 -d 1 -n 2 &> node/$1/cgtop.txt
+  fi
   runOnHost cat /proc/loadavg &> node/$1/loadavg.txt
 }
 
@@ -215,9 +241,11 @@ fi
 mkdir -p node/info
 runOnHost date &> node/info/date.txt
 runOnHost uname -a &> node/info/uname.txt
-runOnHost journalctl -b | head -2000 &> node/info/journalctl_head.txt
-runOnHost journalctl -b -n 2000 &> node/info/journalctl_tail.txt
-runOnHost journalctl -p warning -n 500 &> node/info/journalctl_errwarn.txt
+if [ "${EPHEMERAL}" -eq "0" ]; then
+  runOnHost journalctl -b | head -2000 &> node/info/journalctl_head.txt
+  runOnHost journalctl -b -n 2000 &> node/info/journalctl_tail.txt
+  runOnHost journalctl -p warning -n 500 &> node/info/journalctl_errwarn.txt
+fi
 runOnHost sysctl -a &> node/info/sysctl.txt
 runOnHost lscpu &> node/info/lscpu.txt
 ulimit -a &> node/info/ulimit.txt
@@ -226,17 +254,19 @@ hostname &> node/info/hostname.txt
 runOnHost cat /proc/cpuinfo &> node/info/cpuinfo.txt
 runOnHost cat /proc/meminfo &> node/info/meminfo.txt
 runOnHost cat /proc/version &> node/info/version.txt
-cp -r /host/proc/pressure node/info/ 2>/dev/null
+cp -r ${HOSTPREFIX}/proc/pressure node/info/ 2>/dev/null
 runOnHost cat /etc/*elease* &> node/info/release.txt
 runOnHost df -h &> node/info/df.txt
-runOnHost systemctl list-units &> node/info/systemctlunits.txt
-runOnHost systemd-cgls &> node/info/cgroups.txt
+if [ "${EPHEMERAL}" -eq "0" ]; then
+  runOnHost systemctl list-units &> node/info/systemctlunits.txt
+  runOnHost systemd-cgls &> node/info/cgroups.txt
+fi
 cp /opt/containerdiag_buildinfo.txt node/info/ 2>/dev/null
 pstree -pT &> node/info/pstree.txt
 
 # For cgroup v2, the output is cgroup2fs.
 # For cgroup v1, the output is tmpfs.
-stat -fc %T /host/sys/fs/cgroup/ &> node/info/cgrouptype.txt
+stat -fc %T ${HOSTPREFIX}/sys/fs/cgroup/ &> node/info/cgrouptype.txt
 
 chmod -R a+w node
 
@@ -255,19 +285,30 @@ if [ "${NODOWNLOAD}" -eq "0" ]; then
   # Stop using printInfo since we're packaging that output
   echo "[$(date '+%Y-%m-%d %H:%M:%S.%N %Z')] $(basename "${0}"): Finished with output in ${TARFILE}"
 
-  echo "[$(date '+%Y-%m-%d %H:%M:%S.%N %Z')] $(basename "${0}"): Debug pod is ${DEBUGPODNAME} in namespace ${DEBUGPODNAMESPACE}"
+  if [ "${EPHEMERAL}" -eq "1" ]; then
+    echo "[$(date '+%Y-%m-%d %H:%M:%S.%N %Z')] $(basename "${0}"): Ephemeral container is ${DEBUGCONTAINERNAME} in pod ${DEBUGPODNAME} in namespace ${DEBUGPODNAMESPACE}"
+  else
+    echo "[$(date '+%Y-%m-%d %H:%M:%S.%N %Z')] $(basename "${0}"): Debug pod is ${DEBUGPODNAME} in namespace ${DEBUGPODNAMESPACE}"
+  fi
 
   ls -lh "${TARFILE}"
 
   while true; do
-    echo "[$(date '+%Y-%m-%d %H:%M:%S.%N %Z')] $(basename "${0}"): Files are ready for download using one of the following commands in another window:"
-    echo ""
-    echo "  oc cp ${DEBUGPODNAME}:${TARFILE} $(basename "${TARFILE}") --namespace=${DEBUGPODNAMESPACE} --retries=999"
-    echo ""
-    echo "OR"
-    echo ""
-    echo "  kubectl cp ${DEBUGPODNAME}:${TARFILE} $(basename "${TARFILE}") --namespace=${DEBUGPODNAMESPACE} --retries=999"
-    echo ""
+    if [ "${EPHEMERAL}" -eq "1" ]; then
+      echo "[$(date '+%Y-%m-%d %H:%M:%S.%N %Z')] $(basename "${0}"): Files are ready for download using the following command in another window:"
+      echo ""
+      echo "  kubectl cp ${DEBUGPODNAME}:${TARFILE} $(basename "${TARFILE}") --container=${DEBUGCONTAINERNAME} --namespace=${DEBUGPODNAMESPACE} --retries=999"
+      echo ""
+    else
+      echo "[$(date '+%Y-%m-%d %H:%M:%S.%N %Z')] $(basename "${0}"): Files are ready for download using one of the following commands in another window:"
+      echo ""
+      echo "  oc cp ${DEBUGPODNAME}:${TARFILE} $(basename "${TARFILE}") --namespace=${DEBUGPODNAMESPACE} --retries=999"
+      echo ""
+      echo "OR"
+      echo ""
+      echo "  kubectl cp ${DEBUGPODNAME}:${TARFILE} $(basename "${TARFILE}") --namespace=${DEBUGPODNAMESPACE} --retries=999"
+      echo ""
+    fi
     # We don't just allow a lone ENTER because admins often press ENTER during script execution
     # to visually space output, and those get queued up in the input buffer and would end up
     # immediately returning here before the admin had a chance to download the file.
