@@ -62,6 +62,71 @@ fi
 
 [ "${VERBOSE}" -eq "1" ] && printVerbose "Incoming arguments: ${@}"
 
+if [ "${CONTAINERDIAG_MODE:-}" = "ephemeral" ]; then
+  # There is no host to chroot into and we may not be allowed to chroot, so
+  # resolve the path ourselves. ${1} is the target's root (/proc/${PID}/root).
+  # Absolute symlinks must be resolved relative to ${1}, not our own root,
+  # so walk the path one component at a time.
+  ROOT="${1}"
+
+  resolvePath() {
+    RP_CUR=""
+    RP_REST="${1}"
+    RP_LINKS=0
+    while [ "${RP_REST}" != "" ]; do
+      RP_COMP="${RP_REST%%/*}"
+      case "${RP_REST}" in
+        */*) RP_REST="${RP_REST#*/}" ;;
+        *) RP_REST="" ;;
+      esac
+      case "${RP_COMP}" in
+        ""|.)
+          ;;
+        ..)
+          RP_CUR="${RP_CUR%/*}"
+          ;;
+        *)
+          if [ -L "${ROOT}${RP_CUR}/${RP_COMP}" ]; then
+            RP_LINKS="$((RP_LINKS+1))"
+            if [ "${RP_LINKS}" -gt 40 ]; then
+              return 1
+            fi
+            RP_TARGET="$(readlink "${ROOT}${RP_CUR}/${RP_COMP}")"
+            case "${RP_TARGET}" in
+              /*) RP_CUR="" ;;
+            esac
+            RP_REST="${RP_TARGET}/${RP_REST}"
+          else
+            RP_CUR="${RP_CUR}/${RP_COMP}"
+          fi
+          ;;
+      esac
+    done
+    echo "${RP_CUR}"
+  }
+
+  REALPATH="$(resolvePath "${2}")"
+
+  if [ "${VERBOSE}" -eq "1" ]; then
+    printVerbose "Resolved ${2} to: ${REALPATH}"
+  fi
+
+  if [ "${2%/}" != "${2}" ] || [ -d "${ROOT}${REALPATH}" ]; then
+    # A directory (or a trailing slash which we assume is one)
+    if [ -d "${ROOT}${REALPATH}" ]; then
+      echo "${ROOT}${REALPATH}/"
+    fi
+  else
+    # Not a directory (e.g., a file or a glob), so resolve the parent
+    PARENT="$(resolvePath "$(dirname "${2}")")"
+    if [ -d "${ROOT}${PARENT}" ]; then
+      echo "${ROOT}${PARENT}/$(basename "${2}")"
+    fi
+  fi
+
+  exit 0
+fi
+
 # TODO https://github.com/opencontainers/runc/issues/3462#issuecomment-1155422205
 REALPATH="$(chroot "/host/${1}/" sh -c "if [ -d \"${2}\" ]; then cd \"${2}\"; else cd \$(dirname \"${2}\"); fi && pwd -P" 2>/dev/null)"
 

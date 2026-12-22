@@ -21,9 +21,13 @@
 usage() {
   printf "Usage: %s [options] [-d DEPLOYMENT] [-p POD] COMMANDS...\n" "$(basename "${0}")"
   cat <<"EOF"
+             -c CONTAINER: With -m ephemeral, the container in the pod to target (default: first container of the pod)
              -d DEPLOYMENT: Run COMMANDS on all pods in the specified DEPLOYMENT
              -i IMAGE: The image used for the debug pod (default quay.io/ibm/containerdiag)
              -k: By default, this script uses oc if available. This options forces the use of kubectl
+             -m MODE: node (default): run in a privileged debug pod on the worker node (requires cluster-admin)
+                      ephemeral: run in an ephemeral container in the pod itself (requires kubectl and
+                                 permission to update pods/ephemeralcontainers; does not require cluster-admin)
              -n NAMESPACE: Namespace (optional; defaults to current namespace)
              -p POD: Run COMMANDS on the specified POD
              -q: Do not append the pod name to COMMANDS
@@ -44,6 +48,8 @@ CTL_DEBUG_FLAGS="-t"
 IMAGE="quay.io/ibm/containerdiag:latest"
 TARGETDEPLOYMENT=""
 TARGETPOD=""
+MODE="node"
+TARGETCONTAINER=""
 
 use_kubectl() {
   CTL="kubectl"
@@ -55,8 +61,11 @@ command_exists() {
 }
 
 OPTIND=1
-while getopts "d:hi:kn:p:qv?" opt; do
+while getopts "c:d:hi:km:n:p:qv?" opt; do
   case "$opt" in
+    c)
+      TARGETCONTAINER="${OPTARG}"
+      ;;
     d)
       TARGETDEPLOYMENT="${OPTARG}"
       ;;
@@ -72,6 +81,13 @@ while getopts "d:hi:kn:p:qv?" opt; do
         exit 1
       fi
       use_kubectl
+      ;;
+    m)
+      MODE="${OPTARG}"
+      if [ "${MODE}" != "node" ] && [ "${MODE}" != "ephemeral" ]; then
+        echo "ERROR: Unknown mode ${MODE}. Specify node or ephemeral"
+        usage
+      fi
       ;;
     n)
       NAMESPACE="${OPTARG}"
@@ -99,6 +115,15 @@ if ! command_exists oc && ! command_exists kubectl ; then
   exit 1
 elif ! command_exists oc ; then
   use_kubectl
+fi
+
+# oc debug does not create ephemeral containers, so ephemeral mode requires kubectl
+if [ "${MODE}" = "ephemeral" ]; then
+  if ! command_exists kubectl ; then
+    echo "ERROR: -m ephemeral requires the command kubectl on PATH"
+    exit 1
+  fi
+  CTL="kubectl"
 fi
 
 if [ "${TARGETDEPLOYMENT}" = "" ] && [ "${TARGETPOD}" = "" ]; then
@@ -133,9 +158,41 @@ if [ "${NAMESPACE}" = "" ]; then
   fi
 fi
 
+processPodEphemeral() {
+  POD="${1}"; shift
+
+  CONTAINER="${TARGETCONTAINER}"
+  if [ "${CONTAINER}" = "" ]; then
+    CONTAINER="$("${CTL}" get pod "${POD}" --namespace "${NAMESPACE}" --output "jsonpath={.spec.containers[0].name}")"
+    if [ "${CONTAINER}" = "" ]; then
+      printInfo "Error getting the container name for pod ${POD}. Specify one with -c CONTAINER"
+      return 1
+    fi
+    printInfo "Using container ${CONTAINER} of pod ${POD} (specify -c CONTAINER to change)"
+  fi
+
+  # Ephemeral containers cannot be removed from a pod, so every run needs a unique name
+  EPHEMERALNAME="containerdiag-$(date '+%Y%m%d%H%M%S')"
+
+  if [ "${APPEND}" -eq 1 ]; then
+    set -- "${@}" "${POD}"
+  fi
+
+  printInfo "Processing: ${CTL} debug --namespace ${NAMESPACE} ${POD} -it --image=${IMAGE} --target=${CONTAINER} --container=${EPHEMERALNAME} -- ${@}"
+  "${CTL}" debug --namespace "${NAMESPACE}" "${POD}" -it "--image=${IMAGE}" "--target=${CONTAINER}" "--container=${EPHEMERALNAME}" \
+    "--env=CONTAINERDIAG_MODE=ephemeral" "--env=CONTAINERDIAG_POD=${POD}" "--env=CONTAINERDIAG_NAMESPACE=${NAMESPACE}" \
+    "--env=CONTAINERDIAG_TARGET=${CONTAINER}" "--env=CONTAINERDIAG_CONTAINER=${EPHEMERALNAME}" \
+    -- "${@}" | tee -a diag.log
+}
+
 processPod() {
   POD="${1}"; shift
   WORKER="${1}"; shift
+
+  if [ "${MODE}" = "ephemeral" ]; then
+    processPodEphemeral "${POD}" "${@}"
+    return
+  fi
 
   if [ "${APPEND}" -eq 1 ]; then
     printInfo "Processing: ${CTL} debug node/${WORKER} ${CTL_DEBUG_FLAGS} --image=${IMAGE} -- ${@} ${POD}"
@@ -213,6 +270,10 @@ if [ "${TARGETDEPLOYMENT}" != "" ]; then
     IFS="${OLDIFS}"
     processPod ${LINE} "${@}"
   done
+elif [ "${TARGETPOD}" != "" ] && [ "${MODE}" = "ephemeral" ]; then
+
+  # Ephemeral containers run inside the pod so the worker node isn't needed
+  processPod "${TARGETPOD}" "" "${@}"
 elif [ "${TARGETPOD}" != "" ]; then
 
   # We just need to find the worker node
