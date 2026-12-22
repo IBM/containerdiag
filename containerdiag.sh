@@ -158,6 +158,89 @@ if [ "${NAMESPACE}" = "" ]; then
   fi
 fi
 
+# While kubectl debug -it is attached, the terminal is in raw mode where a newline
+# does not return the cursor to the first column, so messages printed from the
+# background need an explicit carriage return.
+printInfoRaw() {
+  JC_MSG="[$(date '+%Y-%m-%d %H:%M:%S %Z')] $(basename "${0}"): ${*}"
+  echo "${JC_MSG}" >> diag.log
+  printf '\r%s\r\n' "${JC_MSG}"
+}
+
+# javathreaddumps.sh collects javacores from /output/javacore* by default but the
+# JVM may write them elsewhere. The JVM prints the path of every javacore
+# (JVMDUMP010I or JVMDUMP013I, depending on the version) to its stderr, which is
+# the container log that only the client can read. So, while the ephemeral
+# container waits for the download, find the paths in the target's log, copy those
+# javacores out of the same ephemeral container, and delete them from the pod.
+# Javacores already collected from the default path are gone by then.
+collectJavacoresEphemeral() {
+  JC_POD="${1}"; JC_TARGET="${2}"; JC_EPH="${3}"; JC_START="${4}"
+
+  # Wait for run.sh to report that its archive is ready (giving up after 300 tries
+  # of 2 seconds, or if the ephemeral container has ended)
+  JC_TRIES=0
+  until "${CTL}" logs "${JC_POD}" --namespace "${NAMESPACE}" --container "${JC_EPH}" 2>/dev/null | grep -q "Files are ready for download"; do
+    JC_TRIES=$((JC_TRIES+1))
+    if [ "${JC_TRIES}" -gt 300 ] || "${CTL}" get pod "${JC_POD}" --namespace "${NAMESPACE}" --output "jsonpath={.status.ephemeralContainerStatuses[?(@.name=='${JC_EPH}')].state.terminated}" 2>/dev/null | grep -q . ; then
+      return 1
+    fi
+    sleep 2
+  done
+
+  # --since is relative to the node's clock so there are no client clock skew issues.
+  # The extra 10 seconds are a margin for the time between starting and the first dump.
+  JC_SECONDS=$(( $(date +%s) - JC_START + 10 ))
+  if ! JC_LOG="$("${CTL}" logs "${JC_POD}" --namespace "${NAMESPACE}" --container "${JC_TARGET}" "--since=${JC_SECONDS}s" 2>/dev/null)"; then
+    printInfoRaw "Could not read the log of container ${JC_TARGET} (requires permission to get pods/log); only /output/javacore* was collected"
+    return 1
+  fi
+  JC_ALL="$(echo "${JC_LOG}" \
+    | sed -n -e 's/.*JVMDUMP010I Java dump written to \(\/.*javacore[^/[:space:]]*\)[[:space:]]*$/\1/p' \
+             -e 's/.*JVMDUMP013I Processed dump event "[^"]*", detail "[^"]*": \(\/.*javacore[^/[:space:]]*\)[[:space:]]*$/\1/p' | sort -u)"
+
+  if [ "${JC_ALL}" = "" ]; then
+    printInfoRaw "No javacore paths found in the log of container ${JC_TARGET}; only /output/javacore* was collected"
+    return 0
+  fi
+
+  # These paths come from the target's output, which the application controls. They
+  # are later put into a shell command in the ephemeral container and used to copy
+  # and delete files, so only accept absolute paths of safe characters (no spaces,
+  # quotes, ;, $, `, or globs). The files are only read and deleted within the
+  # target container's own filesystem.
+  JC_SAFE='^/[A-Za-z0-9._/-]+$'
+  JC_PATHS="$(echo "${JC_ALL}" | grep -E "${JC_SAFE}")"
+  if [ "$(echo "${JC_ALL}" | grep -vcE "${JC_SAFE}")" -gt 0 ]; then
+    printInfoRaw "Warning: ignoring javacore paths with characters other than letters, digits, '.', '_', '-', and '/'. Use javathreaddumps.sh -c for those."
+  fi
+  if [ "${JC_PATHS}" = "" ]; then
+    return 0
+  fi
+  JC_LIST="$(echo "${JC_PATHS}" | tr '\n' ' ')"
+  JC_LIST="${JC_LIST% }"
+
+  printInfoRaw "Found javacores in the log of container ${JC_TARGET}: ${JC_LIST}"
+  printInfoRaw "Copying them from ${JC_EPH}. Wait for this to finish before typing OK."
+
+  JC_OUT="javacores.${JC_EPH}.tar.gz"
+  if ! "${CTL}" exec --namespace "${NAMESPACE}" "${JC_POD}" --container "${JC_EPH}" -- \
+    sh -c "rm -rf /tmp/jc && mkdir -p /tmp/jc && cd /tmp/jc && podfscp.sh -p ${JC_POD} ${JC_LIST} >/dev/null 2>&1; tar -czf - ." > "${JC_OUT}"; then
+    rm -f "${JC_OUT}"
+    printInfoRaw "Could not copy the javacores from ${JC_EPH} (requires permission to create pods/exec)"
+    return 1
+  fi
+
+  if tar -tzf "${JC_OUT}" 2>/dev/null | grep -q '/javacore'; then
+    printInfoRaw "Downloaded ${JC_OUT}. Removing the javacores from the pod."
+    "${CTL}" exec --namespace "${NAMESPACE}" "${JC_POD}" --container "${JC_EPH}" -- \
+      sh -c "podfsrm.sh -p ${JC_POD} ${JC_LIST} >/dev/null 2>&1; rm -rf /tmp/jc"
+  else
+    rm -f "${JC_OUT}"
+    printInfoRaw "The javacores in the log are no longer in the pod, so javathreaddumps.sh already collected them"
+  fi
+}
+
 processPodEphemeral() {
   POD="${1}"; shift
 
@@ -178,11 +261,28 @@ processPodEphemeral() {
     set -- "${@}" "${POD}"
   fi
 
+  # Unless the user gave javathreaddumps.sh explicit paths with -c, find them from the target's log
+  JCPID=""
+  if [ "$(basename "${1}")" = "javathreaddumps.sh" ]; then
+    DISCOVER=1
+    for ARG in "${@}"; do
+      [ "${ARG}" = "-c" ] && DISCOVER=0
+    done
+    if [ "${DISCOVER}" -eq 1 ]; then
+      collectJavacoresEphemeral "${POD}" "${CONTAINER}" "${EPHEMERALNAME}" "$(date +%s)" &
+      JCPID="${!}"
+    fi
+  fi
+
   printInfo "Processing: ${CTL} debug --namespace ${NAMESPACE} ${POD} -it --image=${IMAGE} --target=${CONTAINER} --container=${EPHEMERALNAME} -- ${@}"
   "${CTL}" debug --namespace "${NAMESPACE}" "${POD}" -it "--image=${IMAGE}" "--target=${CONTAINER}" "--container=${EPHEMERALNAME}" \
     "--env=CONTAINERDIAG_MODE=ephemeral" "--env=CONTAINERDIAG_POD=${POD}" "--env=CONTAINERDIAG_NAMESPACE=${NAMESPACE}" \
     "--env=CONTAINERDIAG_TARGET=${CONTAINER}" "--env=CONTAINERDIAG_CONTAINER=${EPHEMERALNAME}" \
     -- "${@}" | tee -a diag.log
+
+  if [ "${JCPID}" != "" ]; then
+    wait "${JCPID}"
+  fi
 }
 
 processPod() {

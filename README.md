@@ -26,6 +26,7 @@ By default, `containerdiag.sh` runs in a privileged debug pod on the worker node
 
 * `kubectl` on the `PATH` (`oc debug` does not create ephemeral containers) and a cluster that supports ephemeral containers (Kubernetes 1.25 or later).
 * Permission to update `pods/ephemeralcontainers` in the namespace (for example, `oc auth can-i create pods/ephemeralcontainers`). Cluster administrator is not required.
+* To also find and download javacores written outside `/output` (see Behavior), permission to get `pods/log` and to create `pods/exec` in the namespace. Without them, only `/output/javacore*` is collected and a message says so.
 * `containerdiag.sh` only. `containerdiag.bat` does not support `-m ephemeral`.
 * To signal a Java process (for example, `javathreaddumps.sh` uses `kill -3`), the ephemeral container must run as the same user as that process.
 
@@ -36,6 +37,7 @@ By default, `containerdiag.sh` runs in a privileged debug pod on the worker node
 * Each run adds a new ephemeral container named `containerdiag-<timestamp>`. Ephemeral containers cannot be removed from a pod; they stay in a terminated state until the pod is deleted.
 * When data collection completes, `run.sh` prints a `kubectl cp ... --container=...` command. Run it in another window and **only then** type `OK`. Typing `OK` deletes the archive and ends the ephemeral container, after which `kubectl cp` fails with `container not found`.
 * `javathreaddumps.sh` collects javacores from `/output/javacore*` by default. If the JVM writes them elsewhere, use `-c` to specify the paths, for example `-c "/output/javacore* /opt/ol/wlp/output/second/javacore*"`.
+* Unless `-c` is specified, `containerdiag.sh` also finds where the JVM wrote javacores by reading the target container's log (`kubectl logs`) for the `JVMDUMP010I` or `JVMDUMP013I` messages. While the ephemeral container waits for the download, it copies those javacores out of the same ephemeral container into `javacores.containerdiag-<timestamp>.tar.gz` in the current directory and deletes them from the pod. Wait for the `Downloaded javacores...` message (or `No javacore paths found...`) before typing `OK`. Paths with characters other than letters, digits, `.`, `_`, `-`, and `/` are skipped with a warning; use `-c` for those. This requires that the JVM logs to stdout/stderr, which is the norm for containers.
 
 ### Limitations
 
