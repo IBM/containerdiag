@@ -35,7 +35,7 @@ By default, `containerdiag.sh` runs in a privileged debug pod on the worker node
 * The Java process is not assumed to be PID 1 because entrypoint wrappers (for example, shell scripts, `tini`, or `dumb-init`) are common. `podinfo.sh` scans `/proc` for Java processes, ignoring `logViewer`. `-j` returns **all** Java PIDs (so `javathreaddumps.sh` dumps every JVM), and the lowest Java PID is used for the root filesystem (`/proc/$PID/root`). If no Java process is found, PID 1 is used.
 * Each run adds a new ephemeral container named `containerdiag-<timestamp>`. Ephemeral containers cannot be removed from a pod; they stay in a terminated state until the pod is deleted.
 * When data collection completes, `run.sh` prints a `kubectl cp ... --container=...` command. Run it in another window and **only then** type `OK`. Typing `OK` deletes the archive and ends the ephemeral container, after which `kubectl cp` fails with `container not found`.
-* `javathreaddumps.sh` copies javacores from `/output/javacore*` by default. Use `-c` to add other paths, for example `-c "/output/javacore* /opt/ol/wlp/output/second/javacore*"`.
+* `javathreaddumps.sh` finds where each Java process writes its javacores (`IBM_JAVACOREDIR` if set, otherwise the process's working directory), so servers with different output directories are collected without extra options. Directories that are not absolute paths of letters, digits, `.`, `_`, `-`, and `/` are skipped with a warning. If nothing is discovered, `/output/javacore*` is used. Directories set with `-Xdump:directory` or `-Dibm.dump.directory` are not detected. Use `-c` to override discovery with explicit paths, for example `-c "/output/javacore* /opt/ol/wlp/output/second/javacore*"`.
 
 ### Limitations
 
