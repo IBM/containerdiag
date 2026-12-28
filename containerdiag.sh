@@ -174,15 +174,29 @@ printInfoRaw() {
 # container waits for the download, find the paths in the target's log, copy those
 # javacores out of the same ephemeral container, and delete them from the pod.
 # Javacores already collected from the default path are gone by then.
+#
+# Arguments: pod, target container, ephemeral container, start time (epoch seconds),
+# and a file containing the console output of the ephemeral container (see
+# processPodEphemeral), which is how we know when the ephemeral container is waiting.
 collectJavacoresEphemeral() {
-  JC_POD="${1}"; JC_TARGET="${2}"; JC_EPH="${3}"; JC_START="${4}"
+  JC_POD="${1}"; JC_TARGET="${2}"; JC_EPH="${3}"; JC_START="${4}"; JC_CONSOLE="${5}"
 
-  # Wait for run.sh to report that its archive is ready (giving up after 300 tries
-  # of 2 seconds, or if the ephemeral container has ended)
+  # Wait for run.sh to report that its archive is ready by watching the console
+  # output that processPodEphemeral tees to a local file, which avoids repeatedly
+  # calling the API server for the log of the ephemeral container. The text matched
+  # below must stay in sync with the message printed by run.sh. Give up after 300
+  # tries of 2 seconds, or once kubectl debug has ended, which creates
+  # ${JC_CONSOLE}.done. The end is checked before the file so that the last output
+  # is never missed.
   JC_TRIES=0
-  until "${CTL}" logs "${JC_POD}" --namespace "${NAMESPACE}" --container "${JC_EPH}" 2>/dev/null | grep -q "Files are ready for download"; do
+  while true; do
+    JC_ENDED=0
+    [ -f "${JC_CONSOLE}.done" ] && JC_ENDED=1
+    if grep -q "Files are ready for download" "${JC_CONSOLE}" 2>/dev/null; then
+      break
+    fi
     JC_TRIES=$((JC_TRIES+1))
-    if [ "${JC_TRIES}" -gt 300 ] || "${CTL}" get pod "${JC_POD}" --namespace "${NAMESPACE}" --output "jsonpath={.status.ephemeralContainerStatuses[?(@.name=='${JC_EPH}')].state.terminated}" 2>/dev/null | grep -q . ; then
+    if [ "${JC_TRIES}" -gt 300 ] || [ "${JC_ENDED}" -eq 1 ]; then
       return 1
     fi
     sleep 2
@@ -263,14 +277,25 @@ processPodEphemeral() {
 
   # Unless the user gave javathreaddumps.sh explicit paths with -c, find them from the target's log
   JCPID=""
+  JC_CONSOLE=""
   if [ "$(basename "${1}")" = "javathreaddumps.sh" ]; then
     DISCOVER=1
     for ARG in "${@}"; do
       [ "${ARG}" = "-c" ] && DISCOVER=0
     done
     if [ "${DISCOVER}" -eq 1 ]; then
-      collectJavacoresEphemeral "${POD}" "${CONTAINER}" "${EPHEMERALNAME}" "$(date +%s)" &
-      JCPID="${!}"
+      # A private (mode 600) copy of the console output, removed when we are done
+      if JC_CONSOLE="$(mktemp)"; then
+        collectJavacoresEphemeral "${POD}" "${CONTAINER}" "${EPHEMERALNAME}" "$(date +%s)" "${JC_CONSOLE}" &
+        JCPID="${!}"
+        # If the user interrupts the script, stop the watcher and remove the temp files
+        trap 'kill "${JCPID}" 2>/dev/null; rm -f "${JC_CONSOLE}" "${JC_CONSOLE}.done"' EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+      else
+        JC_CONSOLE=""
+        printInfo "Warning: could not create a temporary file; only /output/javacore* will be collected. Use -c for other paths."
+      fi
     fi
   fi
 
@@ -278,10 +303,13 @@ processPodEphemeral() {
   "${CTL}" debug --namespace "${NAMESPACE}" "${POD}" -it "--image=${IMAGE}" "--target=${CONTAINER}" "--container=${EPHEMERALNAME}" \
     "--env=CONTAINERDIAG_MODE=ephemeral" "--env=CONTAINERDIAG_POD=${POD}" "--env=CONTAINERDIAG_NAMESPACE=${NAMESPACE}" \
     "--env=CONTAINERDIAG_TARGET=${CONTAINER}" "--env=CONTAINERDIAG_CONTAINER=${EPHEMERALNAME}" \
-    -- "${@}" | tee -a diag.log
+    -- "${@}" | tee -a diag.log ${JC_CONSOLE:+"${JC_CONSOLE}"}
 
   if [ "${JCPID}" != "" ]; then
+    touch "${JC_CONSOLE}.done"
     wait "${JCPID}"
+    rm -f "${JC_CONSOLE}" "${JC_CONSOLE}.done"
+    trap - EXIT INT TERM
   fi
 }
 
