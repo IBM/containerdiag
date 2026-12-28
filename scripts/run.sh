@@ -295,6 +295,8 @@ if [ "${NODOWNLOAD}" -eq "0" ]; then
 
   while true; do
     if [ "${EPHEMERAL}" -eq "1" ]; then
+      # containerdiag.sh waits for the text "Files are ready for download" in this output
+      # (collectJavacoresEphemeral), so keep it in sync if you change this message.
       echo "[$(date '+%Y-%m-%d %H:%M:%S.%N %Z')] $(basename "${0}"): Files are ready for download using the following command in another window:"
       echo ""
       echo "  kubectl cp ${DEBUGPODNAME}:${TARFILE} $(basename "${TARFILE}") --container=${DEBUGCONTAINERNAME} --namespace=${DEBUGPODNAMESPACE} --retries=999"
