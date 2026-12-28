@@ -107,9 +107,13 @@ RUN mkdir -p /opt/openshift/ && \
     ln -s /opt/openshift/oc /usr/local/bin/ && \
     ln -s /opt/openshift/kubectl /usr/local/bin/
 
-# Install Semeru Java
+# Install Semeru Java from the GitHub releases of ibmruntimes/semeru<N>-binaries. The latest GA release tag
+# (e.g. jdk-17.0.21.10) is resolved from the /releases/latest redirect, and the asset name includes the version.
 RUN mkdir -p /opt/java/${JAVA_VERSION}/ && \
-    wget -q -O - https://www.ibm.com/semeru-runtimes/api/v3/binary/latest/${JAVA_VERSION}/ga/linux/$(if [ "$(uname -m)" = "x86_64" ]; then echo "x64"; else uname -m; fi)/jdk/openj9/normal/ibm | tar -xzf - --directory /opt/ && \
+    ARCH="$(if [ "$(uname -m)" = "x86_64" ]; then echo "x64"; else uname -m; fi)" && \
+    TAG="$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/ibmruntimes/semeru${JAVA_VERSION}-binaries/releases/latest | sed 's|.*/tag/||')" && \
+    test -n "${TAG}" && \
+    wget -q -O - https://github.com/ibmruntimes/semeru${JAVA_VERSION}-binaries/releases/download/${TAG}/ibm-semeru-open-jdk_${ARCH}_linux_${TAG#jdk-}.tar.gz | tar -xzf - --directory /opt/ && \
     mv /opt/jdk* /opt/java/${JAVA_VERSION}/semeru && \
     for J in java javac jar jdmpview javap jcmd jpackcore keytool jstat jdb jps jstack jconsole jjs jmap jrunscript jitserver jshell traceformat; do \
       ln -s /opt/java/${JAVA_VERSION}/semeru/bin/${J} /usr/local/bin/; \
