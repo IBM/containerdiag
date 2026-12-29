@@ -293,10 +293,28 @@ if [ "${NODOWNLOAD}" -eq "0" ]; then
 
   ls -lh "${TARFILE}"
 
+  # In ephemeral mode, containerdiag.sh watches this output for the line below (see
+  # waitEphemeralReady), so keep it in sync if you change it. By default it then
+  # downloads the archive and creates ${TARFILE}.downloaded to tell us that we may
+  # exit (CONTAINERDIAG_DOWNLOAD=auto). Otherwise, the user downloads the archive
+  # and types OK.
+  AUTODOWNLOAD=0
+  READPROMPT="After the download is complete, type OK and press ENTER: "
+  if [ "${EPHEMERAL}" -eq "1" ]; then
+    echo "CONTAINERDIAG_READY file=${TARFILE}"
+    if [ "${CONTAINERDIAG_DOWNLOAD:-}" = "auto" ]; then
+      AUTODOWNLOAD=1
+      READPROMPT=""
+      echo "[$(date '+%Y-%m-%d %H:%M:%S.%N %Z')] $(basename "${0}"): Waiting for containerdiag.sh to download the archive. If it reports an error, download the archive with the command it prints and then type OK."
+    fi
+  fi
+
   while true; do
-    if [ "${EPHEMERAL}" -eq "1" ]; then
-      # containerdiag.sh waits for the text "Files are ready for download" in this output
-      # (collectJavacoresEphemeral), so keep it in sync if you change this message.
+    if [ "${AUTODOWNLOAD}" -eq "1" ]; then
+      if [ -f "${TARFILE}.downloaded" ]; then
+        break
+      fi
+    elif [ "${EPHEMERAL}" -eq "1" ]; then
       echo "[$(date '+%Y-%m-%d %H:%M:%S.%N %Z')] $(basename "${0}"): Files are ready for download using the following command in another window:"
       echo ""
       echo "  kubectl cp ${DEBUGPODNAME}:${TARFILE} $(basename "${TARFILE}") --container=${DEBUGCONTAINERNAME} --namespace=${DEBUGPODNAMESPACE} --retries=999"
@@ -316,19 +334,19 @@ if [ "${NODOWNLOAD}" -eq "0" ]; then
     # immediately returning here before the admin had a chance to download the file.
     #
     # Ctrl^C also works but might cause issues with multi-node executions
-    if read -p "After the download is complete, type OK and press ENTER: " -t ${DELAY} READSTR; then
+    if read -p "${READPROMPT}" -t ${DELAY} READSTR; then
       if [ "${READSTR}" = "OK" ] || [ "${READSTR}" = "ok" ] || [ "${READSTR}" = "O" ] || [ "${READSTR}" = "o" ]; then
         break
       else
         echo "ENTER encountered without OK confirmation; continue waiting..."
       fi
     fi
-    echo ""
+    [ "${AUTODOWNLOAD}" -eq "1" ] || echo ""
   done
 
   echo "[$(date '+%Y-%m-%d %H:%M:%S.%N %Z')] $(basename "${0}"): Processing finished. Deleting ${TARFILE}"
 
-  rm -f "${TARFILE}"
+  rm -f "${TARFILE}" "${TARFILE}.downloaded"
 fi
 
 echo "[$(date '+%Y-%m-%d %H:%M:%S.%N %Z')] $(basename "${0}"): finished."

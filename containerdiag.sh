@@ -27,7 +27,10 @@ usage() {
              -k: By default, this script uses oc if available. This options forces the use of kubectl
              -m MODE: node (default): run in a privileged debug pod on the worker node (requires cluster-admin)
                       ephemeral: run in an ephemeral container in the pod itself (requires kubectl and
-                                 permission to update pods/ephemeralcontainers; does not require cluster-admin)
+                                 permission to update pods/ephemeralcontainers and create pods/exec; does not
+                                 require cluster-admin)
+             -M: With -m ephemeral, do not download the archive automatically. Instead, print the kubectl cp
+                 command and wait for you to run it and then type OK
              -n NAMESPACE: Namespace (optional; defaults to current namespace)
              -p POD: Run COMMANDS on the specified POD
              -q: Do not append the pod name to COMMANDS
@@ -50,6 +53,7 @@ TARGETDEPLOYMENT=""
 TARGETPOD=""
 MODE="node"
 TARGETCONTAINER=""
+AUTODOWNLOAD=1
 
 use_kubectl() {
   CTL="kubectl"
@@ -61,7 +65,7 @@ command_exists() {
 }
 
 OPTIND=1
-while getopts "c:d:hi:km:n:p:qv?" opt; do
+while getopts "c:d:hi:kMm:n:p:qv?" opt; do
   case "$opt" in
     c)
       TARGETCONTAINER="${OPTARG}"
@@ -81,6 +85,9 @@ while getopts "c:d:hi:km:n:p:qv?" opt; do
         exit 1
       fi
       use_kubectl
+      ;;
+    M)
+      AUTODOWNLOAD=0
       ;;
     m)
       MODE="${OPTARG}"
@@ -167,6 +174,29 @@ printInfoRaw() {
   printf '\r%s\r\n' "${JC_MSG}"
 }
 
+# Wait for run.sh to report that its archive is ready by watching the console
+# output that processPodEphemeral tees to a local file, which avoids repeatedly
+# calling the API server for the log of the ephemeral container. The line matched
+# below (CONTAINERDIAG_READY file=PATH) must stay in sync with run.sh. Wait until
+# kubectl debug has ended, which creates ${1}.done. The end is checked before the
+# file so that the last output is never missed. Sets READY_FILE to the path of the
+# archive in the ephemeral container.
+waitEphemeralReady() {
+  WR_CONSOLE="${1}"
+  while true; do
+    WR_ENDED=0
+    [ -f "${WR_CONSOLE}.done" ] && WR_ENDED=1
+    READY_FILE="$(sed -n 's/.*CONTAINERDIAG_READY file=\([^[:space:]]*\).*/\1/p' "${WR_CONSOLE}" 2>/dev/null | tail -n 1)"
+    if [ "${READY_FILE}" != "" ]; then
+      return 0
+    fi
+    if [ "${WR_ENDED}" -eq 1 ]; then
+      return 1
+    fi
+    sleep 2
+  done
+}
+
 # javathreaddumps.sh collects javacores from /output/javacore* by default but the
 # JVM may write them elsewhere. The JVM prints the path of every javacore
 # (JVMDUMP010I or JVMDUMP013I, depending on the version) to its stderr, which is
@@ -175,32 +205,9 @@ printInfoRaw() {
 # javacores out of the same ephemeral container, and delete them from the pod.
 # Javacores already collected from the default path are gone by then.
 #
-# Arguments: pod, target container, ephemeral container, start time (epoch seconds),
-# and a file containing the console output of the ephemeral container (see
-# processPodEphemeral), which is how we know when the ephemeral container is waiting.
+# Arguments: pod, target container, ephemeral container, start time (epoch seconds)
 collectJavacoresEphemeral() {
-  JC_POD="${1}"; JC_TARGET="${2}"; JC_EPH="${3}"; JC_START="${4}"; JC_CONSOLE="${5}"
-
-  # Wait for run.sh to report that its archive is ready by watching the console
-  # output that processPodEphemeral tees to a local file, which avoids repeatedly
-  # calling the API server for the log of the ephemeral container. The text matched
-  # below must stay in sync with the message printed by run.sh. Give up after 300
-  # tries of 2 seconds, or once kubectl debug has ended, which creates
-  # ${JC_CONSOLE}.done. The end is checked before the file so that the last output
-  # is never missed.
-  JC_TRIES=0
-  while true; do
-    JC_ENDED=0
-    [ -f "${JC_CONSOLE}.done" ] && JC_ENDED=1
-    if grep -q "Files are ready for download" "${JC_CONSOLE}" 2>/dev/null; then
-      break
-    fi
-    JC_TRIES=$((JC_TRIES+1))
-    if [ "${JC_TRIES}" -gt 300 ] || [ "${JC_ENDED}" -eq 1 ]; then
-      return 1
-    fi
-    sleep 2
-  done
+  JC_POD="${1}"; JC_TARGET="${2}"; JC_EPH="${3}"; JC_START="${4}"
 
   # --since is relative to the node's clock so there are no client clock skew issues.
   # The extra 10 seconds are a margin for the time between starting and the first dump.
@@ -255,6 +262,75 @@ collectJavacoresEphemeral() {
   fi
 }
 
+# Download the archive from the ephemeral container and then end the ephemeral
+# container by creating ${DL_FILE}.downloaded, which run.sh is waiting for. If the
+# download fails, the ephemeral container is left running so that the user can run
+# the printed kubectl cp command and then type OK.
+#
+# Arguments: pod, ephemeral container, path of the archive in the ephemeral container
+downloadArchiveEphemeral() {
+  DL_POD="${1}"; DL_EPH="${2}"; DL_FILE="${3}"
+
+  # The path comes from the output of the ephemeral container, so only accept
+  # absolute paths of safe characters
+  if ! echo "${DL_FILE}" | grep -qE '^/[A-Za-z0-9._/-]+\.tar\.gz$'; then
+    printInfoRaw "Not downloading automatically because the archive path is unexpected: ${DL_FILE}. Download it with kubectl cp and then type OK."
+    return 1
+  fi
+
+  DL_OUT="$(basename "${DL_FILE}")"
+  printInfoRaw "Downloading ${DL_FILE} from ${DL_EPH} to ${DL_OUT}. Wait for this to finish."
+
+  # Download to a temporary name so that a failed run never leaves a corrupt archive.
+  # kubectl cp resumes a partial transfer with --retries; gzip -t catches a truncated file.
+  DL_OK=0
+  if DL_ERR="$("${CTL}" cp "${DL_POD}:${DL_FILE}" "${DL_OUT}.part" --container "${DL_EPH}" --namespace "${NAMESPACE}" --retries=10 2>&1)"; then
+    if ! gzip -t "${DL_OUT}.part" 2>/dev/null; then
+      DL_ERR="the downloaded file is not a complete gzip archive"
+    elif ! mv "${DL_OUT}.part" "${DL_OUT}"; then
+      DL_ERR="could not rename ${DL_OUT}.part to ${DL_OUT}"
+    else
+      DL_OK=1
+    fi
+  fi
+
+  if [ "${DL_OK}" -eq 1 ]; then
+    printInfoRaw "Downloaded ${DL_OUT}. Ending ${DL_EPH}."
+    if ! "${CTL}" exec --namespace "${NAMESPACE}" "${DL_POD}" --container "${DL_EPH}" -- touch "${DL_FILE}.downloaded"; then
+      printInfoRaw "Could not tell ${DL_EPH} that the download is complete (requires permission to create pods/exec). Type OK to end it."
+      return 1
+    fi
+  else
+    rm -f "${DL_OUT}.part"
+    printInfoRaw "Error downloading ${DL_FILE} from ${DL_EPH}: $(echo "${DL_ERR}" | tr '\n' ' ')"
+    printInfoRaw "${DL_EPH} is still running. Download the archive with the following command and then type OK:"
+    printInfoRaw "  ${CTL} cp ${DL_POD}:${DL_FILE} ${DL_OUT} --container=${DL_EPH} --namespace=${NAMESPACE} --retries=999"
+    return 1
+  fi
+}
+
+# Run in the background while kubectl debug is attached. When run.sh reports that its
+# archive is ready, collect any javacores found in the target's log (the ephemeral
+# container must still be running) and then download the archive.
+#
+# Arguments: pod, target container, ephemeral container, start time (epoch seconds),
+# a file containing the console output of the ephemeral container (see
+# processPodEphemeral), whether to discover javacores (0 or 1), whether to download
+# the archive (0 or 1)
+watchEphemeral() {
+  WE_POD="${1}"; WE_TARGET="${2}"; WE_EPH="${3}"; WE_START="${4}"; WE_CONSOLE="${5}"; WE_DISCOVER="${6}"; WE_DOWNLOAD="${7}"
+
+  waitEphemeralReady "${WE_CONSOLE}" || return 1
+
+  if [ "${WE_DISCOVER}" -eq 1 ]; then
+    collectJavacoresEphemeral "${WE_POD}" "${WE_TARGET}" "${WE_EPH}" "${WE_START}"
+  fi
+
+  if [ "${WE_DOWNLOAD}" -eq 1 ]; then
+    downloadArchiveEphemeral "${WE_POD}" "${WE_EPH}" "${READY_FILE}"
+  fi
+}
+
 processPodEphemeral() {
   POD="${1}"; shift
 
@@ -276,33 +352,43 @@ processPodEphemeral() {
   fi
 
   # Unless the user gave javathreaddumps.sh explicit paths with -c, find them from the target's log
-  JCPID=""
-  JC_CONSOLE=""
+  DISCOVER=0
   if [ "$(basename "${1}")" = "javathreaddumps.sh" ]; then
     DISCOVER=1
     for ARG in "${@}"; do
       [ "${ARG}" = "-c" ] && DISCOVER=0
     done
-    if [ "${DISCOVER}" -eq 1 ]; then
-      # A private (mode 600) copy of the console output, removed when we are done
-      if JC_CONSOLE="$(mktemp)"; then
-        collectJavacoresEphemeral "${POD}" "${CONTAINER}" "${EPHEMERALNAME}" "$(date +%s)" "${JC_CONSOLE}" &
-        JCPID="${!}"
-        # If the user interrupts the script, stop the watcher and remove the temp files
-        trap 'kill "${JCPID}" 2>/dev/null; rm -f "${JC_CONSOLE}" "${JC_CONSOLE}.done"' EXIT
-        trap 'exit 130' INT
-        trap 'exit 143' TERM
-      else
-        JC_CONSOLE=""
-        printInfo "Warning: could not create a temporary file; only /output/javacore* will be collected. Use -c for other paths."
-      fi
+  fi
+
+  # Unless -M was specified, download the archive automatically
+  DOWNLOAD="${AUTODOWNLOAD}"
+
+  JCPID=""
+  JC_CONSOLE=""
+  if [ "${DISCOVER}" -eq 1 ] || [ "${DOWNLOAD}" -eq 1 ]; then
+    # A private (mode 600) copy of the console output, removed when we are done
+    if JC_CONSOLE="$(mktemp)"; then
+      watchEphemeral "${POD}" "${CONTAINER}" "${EPHEMERALNAME}" "$(date +%s)" "${JC_CONSOLE}" "${DISCOVER}" "${DOWNLOAD}" &
+      JCPID="${!}"
+      # If the user interrupts the script, stop the watcher and remove the temp files
+      trap 'kill "${JCPID}" 2>/dev/null; rm -f "${JC_CONSOLE}" "${JC_CONSOLE}.done"' EXIT
+      trap 'exit 130' INT
+      trap 'exit 143' TERM
+    else
+      JC_CONSOLE=""
+      DOWNLOAD=0
+      printInfo "Warning: could not create a temporary file; the archive will not be downloaded automatically and only /output/javacore* will be collected. Use -c for other javacore paths."
     fi
   fi
+
+  DOWNLOADMODE="manual"
+  [ "${DOWNLOAD}" -eq 1 ] && DOWNLOADMODE="auto"
 
   printInfo "Processing: ${CTL} debug --namespace ${NAMESPACE} ${POD} -it --image=${IMAGE} --target=${CONTAINER} --container=${EPHEMERALNAME} -- ${@}"
   "${CTL}" debug --namespace "${NAMESPACE}" "${POD}" -it "--image=${IMAGE}" "--target=${CONTAINER}" "--container=${EPHEMERALNAME}" \
     "--env=CONTAINERDIAG_MODE=ephemeral" "--env=CONTAINERDIAG_POD=${POD}" "--env=CONTAINERDIAG_NAMESPACE=${NAMESPACE}" \
     "--env=CONTAINERDIAG_TARGET=${CONTAINER}" "--env=CONTAINERDIAG_CONTAINER=${EPHEMERALNAME}" \
+    "--env=CONTAINERDIAG_DOWNLOAD=${DOWNLOADMODE}" \
     -- "${@}" | tee -a diag.log ${JC_CONSOLE:+"${JC_CONSOLE}"}
 
   if [ "${JCPID}" != "" ]; then
