@@ -26,7 +26,7 @@ By default, `containerdiag.sh` runs in a privileged debug pod on the worker node
 
 * `kubectl` on the `PATH` (`oc debug` does not create ephemeral containers) and a cluster that supports ephemeral containers (Kubernetes 1.25 or later).
 * Permission to update `pods/ephemeralcontainers` in the namespace (for example, `oc auth can-i create pods/ephemeralcontainers`). Cluster administrator is not required.
-* `containerdiag.sh` only. `containerdiag.bat` does not support `-m ephemeral`.
+* `containerdiag.sh` only. `containerdiag.bat` and `containerdiag.ps1` do not support `-m ephemeral` yet (see [Windows](#windows)).
 * To signal a Java process (for example, `javathreaddumps.sh` uses `kill -3`), the ephemeral container must run as the same user as that process.
 
 ### Behavior
@@ -40,6 +40,20 @@ By default, `containerdiag.sh` runs in a privileged debug pod on the worker node
 ### Limitations
 
 Ephemeral containers run without host access or elevated capabilities, so the following are not available: `tcpdump.sh` and `perf.sh`, host-level information (`journalctl`, `systemctl`, `systemd-cgls`, `systemd-cgtop`), and the container's stdout/stderr log file (use `kubectl logs`). Container cgroup files are collected from the target's own cgroup (cgroup v2).
+
+## Windows
+
+`containerdiag.ps1` is the Windows counterpart of `containerdiag.sh`. It needs only Windows PowerShell 5.1 (included with Windows) or PowerShell 7, and `oc` or `kubectl` on the `PATH`. It takes the same options and arguments as `containerdiag.sh`. For example:
+
+```
+powershell -NoProfile -ExecutionPolicy Bypass -File containerdiag.ps1 -n $NAMESPACE -p $POD javathreaddumps.sh
+```
+
+`-ExecutionPolicy Bypass` applies only to that one PowerShell process. It is needed because the default execution policy can block a script that was downloaded with a browser. Alternatively, review the script and run `Unblock-File .\containerdiag.ps1` once.
+
+Like `containerdiag.sh`, it writes `diag.log` to the current directory. That file contains the output of the commands that ran, which may include sensitive information.
+
+`containerdiag.ps1` currently supports only the default (worker node debug pod) mode, which requires cluster administrator privileges. `-m ephemeral` is not available yet. It is tracked in [#14](https://github.com/IBM/containerdiag/issues/14), and javacore discovery from the container log in [#12](https://github.com/IBM/containerdiag/issues/12). `containerdiag.bat` is the older Windows script, which will be replaced by `containerdiag.ps1`.
 
 ## Support
 
@@ -96,7 +110,7 @@ This image is provided as is without any warranty or support but we will do our 
    podman manifest push --all quay.io/ibm/containerdiag:latest docker://quay.io/ibm/containerdiag:latest
    ```
 
-### Steps to publish new builds of containerdiag.sh and/or containerdiag.bat
+### Steps to publish new builds of containerdiag.sh, containerdiag.ps1 and/or containerdiag.bat
 
 1. Update the date in the `VERSION` variable at the top of the script(s)
 1. `git commit -a -s -S -m "$DESCRIPTION"`
@@ -105,5 +119,5 @@ This image is provided as is without any warranty or support but we will do our 
 1. `git push --tags`
 1. Wait for the [release action](https://github.com/IBM/containerdiag/actions) to complete and find the download links at <https://github.com/IBM/containerdiag/releases/latest>
 1. Update <https://www.ibm.com/support/pages/mustgather-performance-hang-or-high-cpu-issues-websphere-application-server-linux-containers>
-    1. Update the link to `containerdiag.sh` and `containerdiag.bat` to include the tag name
+    1. Update the link to `containerdiag.sh`, `containerdiag.ps1` and `containerdiag.bat` to include the tag name
     1. Update the revision history

@@ -42,6 +42,16 @@ jobs:
             --show-error \
             --fail \
             --request POST \
+            --url https://uploads.github.com/repos/${{github.repository}}/releases/${RELEASE}/assets?name=containerdiag.ps1 \
+            --header "Accept: application/vnd.github.v3+json" \
+            --header "Content-Type: $(file -b --mime-type containerdiag.ps1)" \
+            --header "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            --data-binary @containerdiag.ps1 && \
+          curl \
+            --silent \
+            --show-error \
+            --fail \
+            --request POST \
             --url https://uploads.github.com/repos/${{github.repository}}/releases/${RELEASE}/assets?name=containerdiag.bat \
             --header "Accept: application/vnd.github.v3+json" \
             --header "Content-Type: $(file -b --mime-type containerdiag.bat)" \
